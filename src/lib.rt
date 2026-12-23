@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-opt`: Pure-Rattle Numerical Optimization, Root Finding & Simplex Linear Programming.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - 1D Root Finding: Brent's method (`brent_root`, guaranteed superlinear convergence on sign-change bracket)
+//! - 1D Minimization: Golden-Section Search (`golden_section_min`)
+//! - Unconstrained Multivariate: Gradient Descent with Armijo backtracking (`armijo_gd`) & Nelder-Mead Simplex (`nelder_mead`)
+//! - Linear Programming: Exact tableau Simplex solver (`simplex_maximize`: maximize $c^T x$ s.t. $A x \le b, x \ge 0$).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+/// Brent's bracketed 1D root finder for `f(x) = 0` on `[a, b]` with `f(a) * f(b) <= 0`.
+pub fn brent_root<F: Fn(f64) -> f64>(f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize) -> Option<f64> {
+    let mut fa = f(a);
+    let mut fb = f(b);
+    if fa * fb > 0.0 {
+        return None;
+    }
+    if fa.abs() < fb.abs() {
+        core::mem::swap(&mut a, &mut b);
+        core::mem::swap(&mut fa, &mut fb);
+    }
+    let mut c = a;
+    let mut fc = fa;
+    let mut d = b - a;
+    let mut e = d;
+    for _ in 0..max_iter {
+        if fb.abs() < tol || (b - a).abs() < tol {
+            return Some(b);
+        }
+        if fa * fb > 0.0 {
+            a = c;
+            fa = fc;
+            d = b - a;
+            e = d;
+        }
+        if fa.abs() < fb.abs() {
+            c = b;
+            b = a;
+            a = c;
+            fc = fb;
+            fb = fa;
+            fa = fc;
+        }
+        let m = 0.5 * (a - b);
+        if m.abs() <= tol || fb == 0.0 {
+            return Some(b);
+        }
+        if e.abs() >= tol && fc.abs() > fb.abs() {
+            let s = fb / fc;
+            let (p, q) = if (a - c).abs() < 1e-15 {
+                (2.0 * m * s, 1.0 - s)
+            } else {
+                let q0 = fc / fa;
+                let r = fb / fa;
+                (
+                    s * (2.0 * m * q0 * (q0 - r) - (b - c) * (r - 1.0)),
+                    (q0 - 1.0) * (r - 1.0) * (s - 1.0),
+                )
+            };
+            let (p, q) = if p > 0.0 { (p, -q) } else { (-p, q) };
+            if 2.0 * p < (3.0 * m * q - (tol * q).abs()).min((e * q).abs()) {
+                e = d;
+                d = p / q;
+            } else {
+                d = m;
+                e = m;
+            }
+        } else {
+            d = m;
+            e = m;
+        }
+        c = b;
+        fc = fb;
+        if d.abs() > tol {
+            b += d;
+        } else {
+            b += if m > 0.0 { tol } else { -tol };
+        }
+        fb = f(b);
+    }
+    Some(b)
+}
+
+/// Golden-Section derivative-free 1D unimodal minimizer on `[a, b]`.
+pub fn golden_section_min<F: Fn(f64) -> f64>(f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize) -> (f64, f64) {
+    let inv_phi = 0.618_033_988_749_894_9_f64;
+    let mut c = b - inv_phi * (b - a);
+    let mut d = a + inv_phi * (b - a);
+    let mut fc = f(c);
+    let mut fd = f(d);
+    for _ in 0..max_iter {
+        if (b - a).abs() < tol {
+            break;
+        }
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - inv_phi * (b - a);
+            fc = f(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + inv_phi * (b - a);
+            fd = f(d);
+        }
+    }
+    let x = 0.5 * (a + b);
+    (x, f(x))
+}
+
+/// Multivariate Gradient Descent with Armijo backtracking line search.
+pub fn armijo_gd<F, G>(f: F, grad: G, mut x: Vec<f64>, tol: f64, max_iter: usize) -> (Vec<f64>, f64)
+where
+    F: Fn(&[f64]) -> f64,
+    G: Fn(&[f64]) -> Vec<f64>,
+{
+    for _ in 0..max_iter {
+        let fx = f(&x);
+        let g = grad(&x);
+        let gnorm_sq: f64 = g.iter().map(|v| v * v).sum();
+        if gnorm_sq.sqrt() < tol {
+            return (x, fx);
+        }
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..40 {
+            let cand: Vec<f64> = x.iter().zip(g.iter()).map(|(&xi, &gi)| xi - alpha * gi).collect();
+            if f(&cand) <= fx - 1e-4 * alpha * gnorm_sq {
+                x = cand;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    let fx = f(&x);
+    (x, fx)
+}
+
+/// Derivative-free Nelder-Mead Simplex minimizer in $R^n$.
+pub fn nelder_mead<F: Fn(&[f64]) -> f64>(f: F, x0: &[f64], step: f64, tol: f64, max_iter: usize) -> (Vec<f64>, f64) {
+    let n = x0.len();
+    let mut simplex: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n + 1);
+    simplex.push((x0.to_vec(), f(x0)));
+    for i in 0..n {
+        let mut pt = x0.to_vec();
+        pt[i] += step;
+        let val = f(&pt);
+        simplex.push((pt, val));
+    }
+    for _ in 0..max_iter {
+        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if (simplex[n].1 - simplex[0].1).abs() < tol {
+            break;
+        }
+        let mut centroid = vec![0.0; n];
+        for (pt, _) in &simplex[..n] {
+            for j in 0..n {
+                centroid[j] += pt[j] / (n as f64);
+            }
+        }
+        let worst = &simplex[n].0;
+        let xr: Vec<f64> = (0..n).map(|j| centroid[j] + (centroid[j] - worst[j])).collect();
+        let fr = f(&xr);
+        if fr < simplex[0].1 {
+            let xe: Vec<f64> = (0..n).map(|j| centroid[j] + 2.0 * (xr[j] - centroid[j])).collect();
+            let fe = f(&xe);
+            simplex[n] = if fe < fr { (xe, fe) } else { (xr, fr) };
+        } else if fr < simplex[n - 1].1 {
+            simplex[n] = (xr, fr);
+        } else {
+            let xc: Vec<f64> = (0..n).map(|j| centroid[j] + 0.5 * (worst[j] - centroid[j])).collect();
+            let fc = f(&xc);
+            if fc < simplex[n].1 {
+                simplex[n] = (xc, fc);
+            } else {
+                let best = simplex[0].0.clone();
+                for k in 1..=n {
+                    for j in 0..n {
+                        simplex[k].0[j] = best[j] + 0.5 * (simplex[k].0[j] - best[j]);
+                    }
+                    simplex[k].1 = f(&simplex[k].0);
+                }
+            }
+        }
+    }
+    simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+    simplex[0].clone()
+}
+
+/// Standard-form Simplex LP solver: maximize $c^T x$ subject to $A x \le b, x \ge 0$ (`b >= 0`).
+/// Returns `Some((optimal_x, optimal_objective))` or `None` if unbounded/invalid.
+pub fn simplex_maximize(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
+    let m = a.len();
+    let n = c.len();
+    if m != b.len() || m == 0 || n == 0 || a.iter().any(|r| r.len() != n) || b.iter().any(|&bi| bi < 0.0) {
+        return None;
+    }
+    let cols = n + m + 1;
+    let mut tab = vec![vec![0.0; cols]; m + 1];
+    for i in 0..m {
+        for j in 0..n {
+            tab[i][j] = a[i][j];
+        }
+        tab[i][n + i] = 1.0;
+        tab[i][cols - 1] = b[i];
+    }
+    for j in 0..n {
+        tab[m][j] = -c[j];
+    }
+    let mut basis: Vec<usize> = (n..n + m).collect();
+
+    for _ in 0..500 {
+        // Bland's rule: first negative reduced cost
+        let enter = (0..(cols - 1)).find(|&j| tab[m][j] < -1e-11);
+        let Some(ec) = enter else {
+            break;
+        };
+        let mut leave: Option<(usize, f64)> = None;
+        for i in 0..m {
+            let aij = tab[i][ec];
+            if aij > 1e-12 {
+                let ratio = tab[i][cols - 1] / aij;
+                let better = match leave {
+                    None => true,
+                    Some((_, br)) => ratio < br - 1e-12,
+                };
+                if better {
+                    leave = Some((i, ratio));
+                }
+            }
+        }
+        let Some((lr, _)) = leave else {
+            return None; // Unbounded
+        };
+        let piv = tab[lr][ec];
+        for j in 0..cols {
+            tab[lr][j] /= piv;
+        }
+        for i in 0..=m {
+            if i != lr {
+                let factor = tab[i][ec];
+                if factor.abs() > 1e-15 {
+                    for j in 0..cols {
+                        tab[i][j] -= factor * tab[lr][j];
+                    }
+                }
+            }
+        }
+        basis[lr] = ec;
+    }
+
+    let mut x = vec![0.0; n];
+    for (row, &var) in basis.iter().enumerate() {
+        if var < n {
+            x[var] = tab[row][cols - 1];
+        }
+    }
+    Some((x, tab[m][cols - 1]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brent_golden_armijo_nelder_mead_and_simplex_lp() {
+        // Root of x^2 - 2 = 0 on [1, 2] -> sqrt(2)
+        let r = brent_root(|x| x * x - 2.0, 1.0, 2.0, 1e-12, 100).unwrap();
+        assert!((r - core::f64::consts::SQRT_2).abs() < 1e-10);
+
+        // Min of (x - 3)^2 + 1 on [0, 10]
+        let (xm, ym) = golden_section_min(|x| (x - 3.0) * (x - 3.0) + 1.0, 0.0, 10.0, 1e-9, 200);
+        assert!((xm - 3.0).abs() < 1e-7 && (ym - 1.0).abs() < 1e-12);
+
+        // Armijo GD on (x - 2)^2 + 3(y + 1)^2
+        let (x_gd, f_gd) = armijo_gd(
+            |v| (v[0] - 2.0).powi(2) + 3.0 * (v[1] + 1.0).powi(2),
+            |v| vec![2.0 * (v[0] - 2.0), 6.0 * (v[1] + 1.0)],
+            vec![10.0, -8.0],
+            1e-9,
+            200,
+        );
+        assert!((x_gd[0] - 2.0).abs() < 1e-6 && (x_gd[1] + 1.0).abs() < 1e-6 && f_gd < 1e-12);
+
+        // Nelder-Mead on Rosenbrock (1-x)^2 + 10(y-x^2)^2 -> (1, 1)
+        let (x_nm, f_nm) = nelder_mead(
+            |v| (1.0 - v[0]).powi(2) + 10.0 * (v[1] - v[0] * v[0]).powi(2),
+            &[-0.5, 0.5],
+            0.5,
+            1e-10,
+            600,
+        );
+        assert!((x_nm[0] - 1.0).abs() < 1e-3 && (x_nm[1] - 1.0).abs() < 1e-3 && f_nm < 1e-6);
+
+        // Simplex LP: max 3x + 2y s.t. x + y <= 4, 2x + y <= 6, x,y >= 0 => x=2, y=2, obj=10
+        let (x_lp, obj) = simplex_maximize(
+            &[3.0, 2.0],
+            &[vec![1.0, 1.0], vec![2.0, 1.0]],
+            &[4.0, 6.0],
+        )
+        .unwrap();
+        assert!((x_lp[0] - 2.0).abs() < 1e-9 && (x_lp[1] - 2.0).abs() < 1e-9 && (obj - 10.0).abs() < 1e-9);
+    }
+}
